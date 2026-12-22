@@ -1,0 +1,125 @@
+name: Fetch devkitPro 3DS toolchain (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: windows-latest
+    steps:
+      - name: Download MSYS2 base
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $url = "https://github.com/msys2/MSYS2-installer/releases/download/nightly-x86_64/msys2-base-x86_64-latest.tar.xz"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\msys2.tar.xz"
+          $size = (Get-Item "$env:RUNNER_TEMP\msys2.tar.xz").Length
+          Write-Host "MSYS2 base downloaded: $size bytes"
+          if ($size -lt 30MB) { throw "MSYS2 download too small, abort" }
+
+      - name: Extract MSYS2 to C:\msys64
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\msys64") {
+            Rename-Item -Path "C:\msys64" -NewName "msys64-runner-preinstalled"
+          }
+          tar -xf "$env:RUNNER_TEMP\msys2.tar.xz" -C "C:\"
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
+          if (-not (Test-Path "C:\msys64\usr\bin\bash.exe")) { throw "msys2 bash not found" }
+          Write-Host "MSYS2 extracted to C:\msys64"
+
+      - name: Configure devkitPro repos
+        shell: pwsh
+        run: |
+          $repo = @(
+            '',
+            '[dkp-libs]',
+            'SigLevel = Never',
+            'Server = https://pkg.devkitpro.org/packages',
+            '',
+            '[dkp-windows]',
+            'SigLevel = Never',
+            'Server = https://pkg.devkitpro.org/packages/windows/$arch/'
+          )
+          $repo | Add-Content -Path "C:\msys64\etc\pacman.conf"
+          Get-Content "C:\msys64\etc\pacman.conf" | Select-Object -Last 8
+
+      - name: Initialize pacman
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          & $bash -lc "pacman -Syu --noconfirm"
+          Write-Host "first -Syu exit=$LASTEXITCODE (non-zero is expected on fresh msys2)"
+
+      - name: Install 3ds-dev
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          & $bash -lc "pacman -Syu --noconfirm"
+          if ($LASTEXITCODE -ne 0) { throw "pacman -Syu (2nd) failed" }
+          & $bash -lc "pacman -S --noconfirm 3ds-dev"
+          if ($LASTEXITCODE -ne 0) { throw "pacman 3ds-dev install failed" }
+          Write-Host "--- installed packages ---"
+          & $bash -lc "pacman -Q | grep -i -E 'devkitarm|libctru|citro|3ds' || true"
+          Write-Host "--- where gcc landed ---"
+          & $bash -lc "find /opt/devkitpro -name 'arm-none-eabi-gcc.exe' 2>/dev/null | head -5"
+
+      - name: Copy toolchain to staging dir
+        shell: pwsh
+        run: |
+          $src = "C:\msys64\opt\devkitpro"
+          $dst = "$env:RUNNER_TEMP\devkitPro"
+          if (-not (Test-Path "$src\devkitARM\bin\arm-none-eabi-gcc.exe")) {
+            throw "devkitARM gcc not found at $src - check where gcc landed"
+          }
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Copy-Item -Path "$src\*" -Destination $dst -Recurse -Force
+          Write-Host "copied toolchain to $dst"
+          Get-ChildItem $dst | Select-Object -ExpandProperty Name
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\devkitPro"
+          $gcc = "$root\devkitARM\bin\arm-none-eabi-gcc.exe"
+          $hdr = "$root\libctru\include\3ds.h"
+          if (-not (Test-Path $gcc)) { throw "arm-none-eabi-gcc.exe missing" }
+          if (-not (Test-Path $hdr)) { throw "libctru headers missing" }
+          & $gcc --version
+          Write-Host "Toolchain OK"
+
+      - name: Pack with 7z
+        shell: pwsh
+        run: |
+          $bash = "C:\msys64\usr\bin\bash.exe"
+          & $bash -lc "pacman -Scc --noconfirm" | Out-Null
+          $src = "$env:RUNNER_TEMP\devkitPro"
+          $arc = "$env:RUNNER_TEMP\devkitpro-3ds.7z"
+          $files = Get-ChildItem $src -Recurse -File
+          Write-Host ("source files: {0}, size: {1} MB" -f $files.Count, [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 1))
+          $oldEAP = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & 7z a -t7z -mx=1 -v1800m "$arc" "$src"
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $oldEAP
+          Write-Host "7z exit code: $code"
+          if ($code -ne 0) { throw "7z failed with exit code $code" }
+          $parts = @(Get-ChildItem -Path "$env:RUNNER_TEMP" -Filter "devkitpro-3ds.7z.*" -ErrorAction SilentlyContinue)
+          if ($parts.Count -eq 0) { throw "no 7z parts produced" }
+          $parts | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: devkitpro-3ds
+          name: devkitPro 3DS toolchain (Windows)
+          body: |
+            Auto-built from official devkitPro repos (3ds-dev) via GitHub Actions.
+
+            Download ALL parts (.7z.001, .7z.002, ...) into ONE folder, then:
+              7z x devkitpro-3ds.7z.001
+            Result is a devkitPro folder containing devkitARM, libctru, citro2d, citro3d.
+          files: ${{ runner.temp }}/devkitpro-3ds.7z.*
